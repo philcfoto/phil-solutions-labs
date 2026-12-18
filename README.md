@@ -1,30 +1,44 @@
-# API testing lab (week 10)
+# Capstone: Campaign signal pipeline (week 12)
 
-A Postman collection covering the mock ESP API, the webhook receiver and the metrics service. It runs locally in Postman or Newman, and in GitHub Actions on every push (see `.github/workflows/ci.yml`).
+**Business problem:** a retailer loses conversion signal to ad blockers and browser privacy changes, and can't trust its email revenue numbers. The pipeline captures every order server-side, reconciles it with ESP engagement data, sends accurate conversions to Meta, and alerts when data quality drops.
 
-## What the tests check
+```mermaid
+sequenceDiagram
+    participant Shop as Shop (webhook)
+    participant Node as Node receiver
+    participant ESP as Mock ESP API
+    participant ETL as Python ETL
+    participant SQL as SQL Server
+    participant API as FastAPI service
+    participant Meta as Meta CAPI
+    participant DD as Datadog / Slack
 
-- Status codes for both happy paths and failures (401, 404)
-- Response time budgets
-- Response shape (required keys) and business rules (click rate ≤ open rate)
-- Cursor pagination: page 2 doesn't repeat page 1
-- HMAC signing in a pre-request script (CryptoJS), plus idempotency and bad-signature cases
-
-## Run
-
-```bash
-npm install -g newman
-newman run api/postman/esp-lab.postman_collection.json \
-  -e api/postman/local.postman_environment.json \
-  --folder "Mock ESP" --folder "Webhook receiver"
+    Shop->>Node: order.updated (HMAC signed)
+    Node-->>Shop: 202 Accepted
+    ETL->>ESP: GET /v1/events (paginated, retries)
+    ETL->>SQL: MERGE api_events (idempotent)
+    Node->>SQL: upsert order (latest wins)
+    API->>SQL: campaign metrics queries
+    ETL->>Meta: Purchase event (event_id, hashed email)
+    ETL->>DD: metrics + event
+    DD-->>DD: monitor evaluates
+    DD->>Slack: alert if quarantine > threshold
 ```
 
-Add `--folder "Metrics service (needs SQL Server)"` when the database is running.
+## Design decisions to talk through
 
-## Debugging drill: passes locally, fails in CI
+| Decision | Why | Trade-off |
+| --- | --- | --- |
+| Acknowledge webhooks with 202, then process | Providers time out quickly and retry | Need idempotency and a durable queue in production |
+| `MERGE` on an external id | Reruns and retries never duplicate data | Slower than a bulk insert at very high volume |
+| Quarantine with reasons, not silent drops | Every row is accounted for, so mismatches are traceable | Someone has to review the quarantine |
+| Server-side CAPI alongside Pixel | Recovers lost signal; `event_id` deduplication | Must hash PII and respect consent |
+| Monitors as code | Repeatable and reviewable | Needs an application key with management scope |
 
-Things to try one at a time, then diagnose from the Actions log alone:
+## Status
 
-1. Hard-code `http://localhost:8001` in a request instead of `{{espBaseUrl}}`, then change the CI port.
-2. Remove the `sleep`/health-wait step in the workflow so tests start before the servers are up.
-3. Add an assertion that depends on the local time zone.
+- [ ] Wire the Node receiver to write orders into SQL Server
+- [ ] Send CAPI events from the ETL for new paid orders
+- [ ] Docker Compose for the whole stack
+- [ ] Record three 5-minute troubleshooting walkthroughs
+- [ ] Publish a case study on philcarpenter.co.uk
