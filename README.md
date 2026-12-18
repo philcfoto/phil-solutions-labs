@@ -1,44 +1,48 @@
-# Capstone: Campaign signal pipeline (week 12)
+# SQL lab (weeks 1–3)
 
-**Business problem:** a retailer loses conversion signal to ad blockers and browser privacy changes, and can't trust its email revenue numbers. The pipeline captures every order server-side, reconciles it with ESP engagement data, sends accurate conversions to Meta, and alerts when data quality drops.
+SQL Server 2022 in Docker, on a data model that mirrors email service providers (Adobe Campaign, Acoustic, Dotdigital, Klaviyo).
+
+## Data model
 
 ```mermaid
-sequenceDiagram
-    participant Shop as Shop (webhook)
-    participant Node as Node receiver
-    participant ESP as Mock ESP API
-    participant ETL as Python ETL
-    participant SQL as SQL Server
-    participant API as FastAPI service
-    participant Meta as Meta CAPI
-    participant DD as Datadog / Slack
-
-    Shop->>Node: order.updated (HMAC signed)
-    Node-->>Shop: 202 Accepted
-    ETL->>ESP: GET /v1/events (paginated, retries)
-    ETL->>SQL: MERGE api_events (idempotent)
-    Node->>SQL: upsert order (latest wins)
-    API->>SQL: campaign metrics queries
-    ETL->>Meta: Purchase event (event_id, hashed email)
-    ETL->>DD: metrics + event
-    DD-->>DD: monitor evaluates
-    DD->>Slack: alert if quarantine > threshold
+erDiagram
+    providers ||--o{ contacts : has
+    providers ||--o{ lists : has
+    lists ||--o{ list_members : contains
+    contacts ||--o{ list_members : joins
+    lists ||--o{ campaigns : targets
+    campaigns ||--o{ sends : produces
+    contacts ||--o{ sends : receives
+    sends ||--o{ events : generates
+    contacts ||--o{ orders : places
+    campaigns |o--o{ orders : "last-click attribution"
 ```
 
-## Design decisions to talk through
+## Run
 
-| Decision | Why | Trade-off |
+```bash
+docker compose up -d sqlserver
+./sql/run.sh                          # 00 create, 01 schema, 02 seed
+./sql/run.sh 03_core_queries.sql      # or open the file in VS Code (mssql extension)
+```
+
+Connection for VS Code / Azure Data Studio: server `localhost,1433`, user `sa`, password from `.env`, tick **Trust server certificate**.
+
+## Files
+
+| File | Week | Contents |
 | --- | --- | --- |
-| Acknowledge webhooks with 202, then process | Providers time out quickly and retry | Need idempotency and a durable queue in production |
-| `MERGE` on an external id | Reruns and retries never duplicate data | Slower than a bulk insert at very high volume |
-| Quarantine with reasons, not silent drops | Every row is accounted for, so mismatches are traceable | Someone has to review the quarantine |
-| Server-side CAPI alongside Pixel | Recovers lost signal; `event_id` deduplication | Must hash PII and respect consent |
-| Monitors as code | Repeatable and reviewable | Needs an application key with management scope |
+| `01_schema.sql` | 1 | Tables, keys, check constraints |
+| `02_seed.sql` | 1 | Synthetic data using a tally CTE and `NEWID()` |
+| `03_core_queries.sql` | 1 | 15 queries: open/click rates, CTOR, bounces, revenue per send |
+| `04_analytics.sql` | 2 | Running totals, `ROW_NUMBER`, `LAG`, cohorts, RFM, last-touch attribution, reconciliation drill |
+| `05_performance.sql` | 3 | Non-sargable vs sargable, indexes, DMVs, stored procedure with `TRY...CATCH` |
+| `drills/broken_queries.sql` | 1 | Six queries that return the wrong answer |
 
-## Status
+## Results log
 
-- [ ] Wire the Node receiver to write orders into SQL Server
-- [ ] Send CAPI events from the ETL for new paid orders
-- [ ] Docker Compose for the whole stack
-- [ ] Record three 5-minute troubleshooting walkthroughs
-- [ ] Publish a case study on philcarpenter.co.uk
+Record before/after numbers from week 3 here.
+
+| Query | Before (logical reads / CPU ms) | After | Change made |
+| --- | --- | --- | --- |
+| STEP 1 → STEP 2 | | | |

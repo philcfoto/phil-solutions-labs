@@ -1,84 +1,92 @@
-// Week 7: async JavaScript against the FastAPI metrics service.
-// Serve this folder on port 5173:  npx serve -l 5173 .
-const API = 'http://localhost:8000';
-const statusEl = document.querySelector('#status');
+// Week 8: webhook receiver.
+// Reliability rules implemented here (and worth explaining in interview):
+//  1. Verify the HMAC signature against the RAW body, before JSON parsing.
+//  2. Compare signatures in constant time (timingSafeEqual).
+//  3. Reject stale timestamps to stop replay attacks.
+//  4. Respond 2xx fast; do the work asynchronously.
+//  5. Be idempotent: providers retry, so the same event id can arrive twice.
+//  6. Handle out-of-order delivery: never let an older update overwrite a newer one.
+import crypto from 'node:crypto';
+import express from 'express';
 
-function setStatus(msg, isError = false) {
-  statusEl.textContent = msg;
-  statusEl.classList.toggle('error', isError);
+const MAX_SKEW_SECONDS = 300;
+
+export function sign(rawBody, secret, timestamp) {
+  return crypto.createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex');
 }
 
-// fetch only rejects on network failure (including CORS blocks),
-// NOT on 4xx/5xx, so check res.ok explicitly.
-async function getJson(path, { timeoutMs = 8000 } = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${API}${path}`, { signal: controller.signal });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`${res.status} ${res.statusText} on ${path}: ${body.slice(0, 200)}`);
+export function verifySignature(rawBody, secret, timestamp, signature) {
+  if (!signature || !timestamp) return { ok: false, reason: 'missing signature headers' };
+  const age = Math.abs(Date.now() / 1000 - Number(timestamp));
+  if (!Number.isFinite(age) || age > MAX_SKEW_SECONDS) return { ok: false, reason: 'timestamp outside tolerance' };
+
+  const expected = Buffer.from(sign(rawBody, secret, timestamp), 'hex');
+  const given = Buffer.from(String(signature), 'hex');
+  if (expected.length !== given.length) return { ok: false, reason: 'signature length mismatch' };
+  return crypto.timingSafeEqual(expected, given) ? { ok: true } : { ok: false, reason: 'signature mismatch' };
+}
+
+export function createApp({ secret, log = console } = {}) {
+  if (!secret) throw new Error('WEBHOOK_SECRET is required');
+
+  const seenEventIds = new Set();            // idempotency store (use Redis/DB in production)
+  const latestByResource = new Map();        // resource id -> { updatedAt, data }
+  const stats = { received: 0, duplicates: 0, rejected: 0, staleIgnored: 0, processed: 0 };
+
+  const app = express();
+
+  // express.raw keeps the body as a Buffer so the signature is computed on the exact bytes sent
+  app.post('/webhooks/orders', express.raw({ type: 'application/json', limit: '1mb' }), (req, res) => {
+    stats.received += 1;
+    const raw = req.body instanceof Buffer ? req.body.toString('utf8') : '';
+    const check = verifySignature(raw, secret, req.get('x-lab-timestamp'), req.get('x-lab-signature'));
+    if (!check.ok) {
+      stats.rejected += 1;
+      log.warn?.(`[webhook] rejected: ${check.reason}`);
+      return res.status(401).json({ error: check.reason });
     }
-    return await res.json();
-  } catch (err) {
-    if (err.name === 'AbortError') throw new Error(`Timed out after ${timeoutMs} ms on ${path}`);
-    if (err instanceof TypeError) {
-      // Network error or CORS block: the browser hides the detail from JS. Check the console.
-      throw new Error(`Network/CORS error on ${path}. Is the API running, and is this origin in CORS_ORIGINS?`);
+
+    let event;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      stats.rejected += 1;
+      return res.status(400).json({ error: 'invalid JSON' });
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
+    if (!event.id || !event.data?.order_id || !event.data?.updated_at) {
+      stats.rejected += 1;
+      return res.status(422).json({ error: 'missing id, data.order_id or data.updated_at' });
+    }
+
+    if (seenEventIds.has(event.id)) {
+      stats.duplicates += 1;
+      return res.status(200).json({ status: 'duplicate ignored' });   // 200 so the provider stops retrying
+    }
+    seenEventIds.add(event.id);
+
+    res.status(202).json({ status: 'accepted' });   // acknowledge first...
+    setImmediate(() => handleEvent(event));             // ...then do the work
+  });
+
+  function handleEvent(event) {
+    const { order_id: orderId, updated_at: updatedAt } = event.data;
+    const current = latestByResource.get(orderId);
+    if (current && new Date(current.updatedAt) >= new Date(updatedAt)) {
+      stats.staleIgnored += 1;
+      log.info?.(`[webhook] stale update ignored for ${orderId}`);
+      return;
+    }
+    latestByResource.set(orderId, { updatedAt, data: event.data });
+    stats.processed += 1;
+    log.info?.(`[webhook] processed ${event.type} ${orderId} status=${event.data.status}`);
   }
+
+  app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+  app.get('/stats', (_req, res) => res.json(stats));
+  app.get('/orders/:id', (req, res) => {
+    const order = latestByResource.get(req.params.id);
+    return order ? res.json(order) : res.status(404).json({ error: 'not found' });
+  });
+
+  return app;
 }
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-}
-
-async function showMetrics(campaignId) {
-  const detail = document.querySelector('#detail');
-  detail.innerHTML = '<p>Loading metrics…</p>';
-  try {
-    const m = await getJson(`/campaigns/${campaignId}/metrics`);
-    const rows = [
-      ['Sends', m.sends, null],
-      ['Open rate', `${m.open_rate_pct.toFixed(1)}%`, m.open_rate_pct],
-      ['Click rate', `${m.click_rate_pct.toFixed(1)}%`, m.click_rate_pct],
-      ['Net revenue', `£${m.net_revenue.toLocaleString('en-GB', { minimumFractionDigits: 2 })}`, null],
-    ];
-    detail.innerHTML = `<h2>${escapeHtml(m.name)}</h2><table>${rows
-      .map(([k, v, pct]) => `<tr><th>${k}</th><td>${v}</td><td style="width:50%">${
-        pct === null ? '' : `<div class="bar" style="width:${Math.min(pct, 100)}%"></div>`
-      }</td></tr>`)
-      .join('')}</table>`;
-  } catch (err) {
-    detail.innerHTML = '';
-    setStatus(err.message, true);
-    console.error(err);
-  }
-}
-
-async function init() {
-  try {
-    const campaigns = await getJson('/campaigns?limit=25');
-    const tbody = document.querySelector('#campaigns');
-    tbody.innerHTML = campaigns
-      .map((c) => `<tr class="campaign" data-id="${c.campaign_id}"><td>${escapeHtml(c.name)}</td><td>${c.channel}</td><td>${new Date(c.sent_at).toLocaleDateString('en-GB')}</td></tr>`)
-      .join('');
-    // One delegated listener instead of one per row
-    tbody.addEventListener('click', (e) => {
-      const row = e.target.closest('tr.campaign');
-      if (row) showMetrics(row.dataset.id);
-    });
-    setStatus(`${campaigns.length} campaigns loaded. Click one for metrics.`);
-  } catch (err) {
-    setStatus(err.message, true);
-    console.error(err);
-  }
-}
-
-// Catch anything that slips through, so silent failures show up in the console.
-window.addEventListener('unhandledrejection', (e) => console.error('Unhandled promise rejection:', e.reason));
-
-init();
